@@ -1,5 +1,10 @@
 # Google Research MCP Server
 
+> **Stops working on January 1, 2027.** This server uses Google's Custom Search JSON API, which
+> [Google is shutting down on that date](https://developers.google.com/custom-search/v1/overview)
+> and has closed to new customers. Use [deep-search-mcp](https://github.com/thejusdutt/deep-search-mcp)
+> instead; it gets its results from Serper.
+
 An MCP server that researches a topic with many Google searches: it splits the topic into aspects, searches them in parallel, fetches the pages, scores the sources and returns one report with numbered citations.
 
 [![npm version](https://badge.fury.io/js/google-research-mcp.svg)](https://www.npmjs.com/package/google-research-mcp)
