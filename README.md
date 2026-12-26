@@ -1,178 +1,37 @@
-# Google Research MCP Server v2.0.0 - Multi-Agent Architecture
+# Google Research MCP Server
 
-An MCP server that implements **Anthropic's Multi-Agent Research Architecture** with true subagent spawning, adaptive stopping, and citation processing.
+An MCP server that researches a topic with many Google searches: it splits the topic into aspects, searches them in parallel, fetches the pages, scores the sources and returns one report with numbered citations.
 
 [![npm version](https://badge.fury.io/js/google-research-mcp.svg)](https://www.npmjs.com/package/google-research-mcp)
 
-## Architecture Overview
+**Which one to use:** for plain web search use [deep-search-mcp](https://github.com/thejusdutt/deep-search-mcp). Use this server for one report from many searches, [google-search-mcp](https://github.com/thejusdutt/google-search-mcp) for single searches with the same Google credentials, and [kiro-research-mcp](https://github.com/thejusdutt/kiro-research-mcp) for Tavily search with sessions and citations.
 
-This implementation is **fully compliant** with Anthropic's multi-agent research system:
+## How It Works
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                    Multi-Agent Research System                   │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                  │
-│  ┌──────────────────────────────────────────────────────────┐   │
-│  │              LEAD RESEARCHER (Orchestrator)               │   │
-│  │                                                           │   │
-│  │  • think(plan approach) - Decompose into aspects          │   │
-│  │  • create subagents - Spawn parallel workers              │   │
-│  │  • think(synthesize) - Combine findings                   │   │
-│  │  • evaluate coverage - "More research needed?"            │   │
-│  │  • complete_task - Return final report                    │   │
-│  └──────────────────────────────────────────────────────────┘   │
-│                              │                                   │
-│              ┌───────────────┼───────────────┐                  │
-│              ▼               ▼               ▼                  │
-│  ┌────────────────┐ ┌────────────────┐ ┌────────────────┐      │
-│  │  SUBAGENT 1    │ │  SUBAGENT 2    │ │  SUBAGENT N    │      │
-│  │  (Aspect A)    │ │  (Aspect B)    │ │  (Aspect N)    │      │
-│  │                │ │                │ │                │      │
-│  │ • web_search   │ │ • web_search   │ │ • web_search   │      │
-│  │ • think(eval)  │ │ • think(eval)  │ │ • think(eval)  │      │
-│  │ • complete     │ │ • complete     │ │ • complete     │      │
-│  └────────────────┘ └────────────────┘ └────────────────┘      │
-│              │               │               │                  │
-│              └───────────────┼───────────────┘                  │
-│                              ▼                                   │
-│  ┌──────────────────────────────────────────────────────────┐   │
-│  │                    CITATION AGENT                         │   │
-│  │  • Process documents                                      │   │
-│  │  • Identify citation locations                            │   │
-│  │  • Insert inline citations [1], [2], etc.                │   │
-│  │  • Generate references section                            │   │
-│  └──────────────────────────────────────────────────────────┘   │
-│                              │                                   │
-│  ┌──────────────────────────────────────────────────────────┐   │
-│  │                    MEMORY MODULE                          │   │
-│  │  • save plan                                              │   │
-│  │  • retrieve context                                       │   │
-│  │  • persist findings                                       │   │
-│  │  • track gaps                                             │   │
-│  └──────────────────────────────────────────────────────────┘   │
-│                                                                  │
-└─────────────────────────────────────────────────────────────────┘
-```
+The steps follow the outline of [Anthropic's multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system), but this server is plain code. **No language model runs in it.** The report is collected page text; the model that calls the tool reads it and draws the conclusions.
 
-## Process Flow
+1. **Plan** - The topic is combined with a fixed list of aspects (see [Depth Levels](#depth-levels)).
+2. **Search** - Each aspect gets a "subagent": an async function that runs 2-5 searches from query templates and fetches the pages. 2-4 aspects run in parallel per iteration.
+3. **Evaluate** - A coverage score counts aspects searched, primary and authoritative domains, and amount of text. It does not judge the content.
+4. **Repeat** - Aspects with no or few sources are searched again until the score reaches the threshold or the iteration limit is reached.
+5. **Report** - Sources are numbered by quality score. An inline marker such as [1] is added where a sentence names the source's domain or title.
 
-Based on Anthropic's sequence diagram:
+Sessions are kept in memory and are lost when the server stops.
 
-```
-User                LeadResearcher        Subagent1         Subagent2         Memory          CitationAgent
- │                       │                    │                 │                │                  │
- │──send user query────▶│                    │                 │                │                  │
- │                       │                    │                 │                │                  │
- │                       │◀─────────────────────────────────────────────────────│                  │
- │                       │  think(plan approach)                                │                  │
- │                       │                    │                 │                │                  │
- │                       │──save plan────────────────────────────────────────▶│                  │
- │                       │                    │                 │                │                  │
- │                       │──retrieve context──────────────────────────────────▶│                  │
- │                       │                    │                 │                │                  │
- │                       │                    │                 │                │                  │
- │                       │══════════════════════════════════════════════════════│                  │
- │                       │                 ITERATIVE RESEARCH LOOP              │                  │
- │                       │══════════════════════════════════════════════════════│                  │
- │                       │                    │                 │                │                  │
- │                       │──create subagent──▶│                 │                │                  │
- │                       │──create subagent────────────────────▶│                │                  │
- │                       │                    │                 │                │                  │
- │                       │                    │──web_search────▶│                │                  │
- │                       │                    │◀───results──────│                │                  │
- │                       │                    │                 │                │                  │
- │                       │                    │  think(evaluate)│                │                  │
- │                       │                    │                 │                │                  │
- │                       │◀──complete_task────│                 │                │                  │
- │                       │                    │                 │                │                  │
- │                       │                    │                 │──web_search───▶│                  │
- │                       │                    │                 │◀──results──────│                  │
- │                       │                    │                 │                │                  │
- │                       │                    │                 │ think(evaluate)│                  │
- │                       │                    │                 │                │                  │
- │                       │◀─────────────────────complete_task───│                │                  │
- │                       │                    │                 │                │                  │
- │                       │  think(synthesize results)           │                │                  │
- │                       │                    │                 │                │                  │
- │                       │         ┌─────────────────────┐      │                │                  │
- │                       │         │ More research needed?│      │                │                  │
- │                       │         └─────────────────────┘      │                │                  │
- │                       │              │           │           │                │                  │
- │                       │         [Continue]   [Exit Loop]     │                │                  │
- │                       │              │           │           │                │                  │
- │                       │══════════════════════════════════════════════════════│                  │
- │                       │                    │                 │                │                  │
- │                       │──complete_task (research result)────────────────────▶│                  │
- │                       │                    │                 │                │                  │
- │                       │                    │                 │                │──────────────────▶│
- │                       │                    │                 │                │  Process docs +   │
- │                       │                    │                 │                │  insert citations │
- │                       │◀───────────────────────────────────────────────────────────────────────│
- │                       │                    │                 │                │  Report with      │
- │                       │                    │                 │                │  citations        │
- │                       │──persist results──────────────────────────────────▶│                  │
- │                       │                    │                 │                │                  │
- │◀──return research─────│                    │                 │                │                  │
- │   results with        │                    │                 │                │                  │
- │   citations           │                    │                 │                │                  │
-```
-
-## Key Features
-
-### 1. True Subagent Spawning
-Each aspect gets its own subagent that runs independently:
-- Generates aspect-specific queries
-- Executes web searches
-- Fetches full page content
-- Evaluates findings
-- Reports back to Lead Researcher
-
-### 2. Think/Evaluate Phases
-Explicit reasoning phases between iterations:
-- `think(plan approach)` - Decompose topic into aspects
-- `think(evaluate)` - Each subagent evaluates its findings
-- `think(synthesize)` - Lead Researcher combines all findings
-
-### 3. Adaptive Stopping
-Dynamic "More research needed?" decision:
-- Coverage score calculation (0-100%)
-- Configurable thresholds per depth level
-- Gap identification and filling
-- Exits early when coverage is sufficient
-
-### 4. Aspect-Based Decomposition
-Topics are broken into researchable aspects:
-- Basic: 2 aspects (overview, mechanism)
-- Moderate: 5 aspects (+use cases, benefits, challenges)
-- Comprehensive: 11 aspects (+history, comparisons, implementation, future, research, case studies)
-
-### 5. Memory Module
-Persistent context across iterations:
-- Research plan storage
-- Findings per aspect
-- Gap tracking
-- Iteration history
-
-### 6. Citation Agent
-Dedicated citation processing:
-- Assigns citation IDs by quality
-- Inserts inline citations [1], [2]
-- Generates references section
-- Groups by quality tier
+Only public http(s) addresses are fetched, checked on every redirect, with limits of 30 s and 5 MB per page. PDFs and other binary files are skipped.
 
 ## Tools
 
 | Tool | Description |
 |------|-------------|
-| `google_research` | **Full multi-agent research** with all components |
-| `deep_search` | Search + fetch full content (single iteration) |
+| `google_research` | Full research on a topic: all steps above, one report |
+| `deep_search` | Search + fetch full content (web, news or image URLs) |
 | `deep_search_news` | News-specific deep search |
 | `fetch_page` | Fetch single page content |
 | `google_search` | Simple search (snippets only) |
 | `web_search` | Search with quality scoring |
 | `research_session` | Manual session management |
-| `run_subagent` | Manually spawn a subagent |
+| `run_subagent` | Search one aspect in a session |
 | `evaluate_coverage` | Check coverage and gaps |
 | `add_source` | Add source to session |
 | `get_citations` | Format citations |
@@ -184,7 +43,7 @@ Dedicated citation processing:
   "mcpServers": {
     "google-research": {
       "command": "npx",
-      "args": ["google-research-mcp"],
+      "args": ["-y", "google-research-mcp"],
       "env": {
         "GOOGLE_API_KEY": "your-api-key",
         "GOOGLE_CX": "your-search-engine-id"
@@ -208,27 +67,21 @@ Dedicated citation processing:
 
 ## Usage Examples
 
-### Full Multi-Agent Research
+### Full Research
 
 ```
 "Research quantum computing with comprehensive depth"
 ```
 
-This triggers the full architecture:
-1. Lead Researcher plans 11 aspects
-2. Spawns 3-4 subagents per iteration
-3. Each subagent researches in parallel
-4. Evaluates coverage after each iteration
-5. Continues until 90% coverage or max iterations
-6. Citation Agent processes final report
+This plans 11 aspects, searches 3-4 of them per iteration, and stops at 90% coverage or after 4 iterations. It can use many Custom Search API queries, so check your daily quota.
 
-### Manual Subagent Control
+### Manual Control
 
 ```javascript
 // Create session
 research_session({ action: "create", topic: "AI safety", depth: "moderate" })
 
-// Spawn specific subagents
+// Search specific aspects
 run_subagent({ sessionId: "rs_xxx", aspect: "AI alignment techniques" })
 run_subagent({ sessionId: "rs_xxx", aspect: "AI safety research organizations" })
 
@@ -249,7 +102,7 @@ research_session({ action: "complete", sessionId: "rs_xxx" })
 
 ## Source Quality Scoring
 
-Based on Anthropic's source quality heuristics:
+Scored by domain, with rules of this server:
 
 | Score | Tier | Examples |
 |-------|------|----------|
@@ -261,14 +114,21 @@ Based on Anthropic's source quality heuristics:
 
 ## Changelog
 
-### v2.0.0 - Multi-Agent Architecture (Anthropic Compliant)
-- **NEW: True subagent spawning** - Parallel workers for different aspects
-- **NEW: Think/Evaluate phases** - Explicit reasoning between iterations
-- **NEW: Adaptive stopping** - Dynamic "More research needed?" decision
+### v2.0.1
+- Private, local and cloud metadata addresses are no longer fetched
+- Time and size limits per page; hostile HTML no longer blocks the server
+- `search_type: "images"` works in `deep_search`
+- Reports keep their line breaks
+- Corrected claims: the server runs no language model
+
+### v2.0.0
+- **NEW: Parallel workers** for different aspects
+- **NEW: Evaluation** between iterations
+- **NEW: Adaptive stopping** by coverage score
 - **NEW: Aspect-based decomposition** - Topics broken into researchable aspects
-- **NEW: Memory module** - Persistent context across iterations
-- **NEW: Citation Agent** - Dedicated citation processing with inline insertion
-- **NEW: `run_subagent` tool** - Manual subagent control
+- **NEW: Session memory** across iterations
+- **NEW: Citation numbers** with inline markers
+- **NEW: `run_subagent` tool** - Search one aspect
 - **NEW: `evaluate_coverage` tool** - Check coverage and gaps
 - **NEW: `deep_search_news` tool** - News-specific deep search
 - Improved report generation with subagent reports

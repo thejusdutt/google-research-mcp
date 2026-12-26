@@ -2,7 +2,7 @@
   "mcpServers": {
     "google-research": {
       "command": "npx",
-      "args": ["@anthropic-tools/google-research-mcp"],
+      "args": ["-y", "google-research-mcp"],
       "env": {
         "GOOGLE_API_KEY": "your-google-api-key",
         "GOOGLE_CX": "your-search-engine-id"
