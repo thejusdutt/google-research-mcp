@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 /**
- * Google Research MCP Server v2.0.0
+ * Google Research MCP Server
  * 
- * FULLY COMPLIANT with Anthropic's Multi-Agent Research Architecture
+ * Follows the outline of Anthropic's multi-agent research system in plain code.
+ * No language model runs in this server: the plan and the queries come from
+ * templates, and a "subagent" is an async function that searches one aspect.
  * 
  * Architecture Components:
  * 1. LeadResearcher (Orchestrator) - Plans, coordinates, synthesizes
@@ -11,17 +13,22 @@
  * 4. Memory Module - Persists context, notes, and findings
  * 
  * Key Features:
- * - True subagent spawning for different aspects
+ * - Parallel workers for different aspects
  * - Think/Evaluate phases between iterations
  * - Dynamic gap detection with adaptive stopping
  * - Aspect-based decomposition
  * - Context retrieval for query refinement
- * - Full citation agent for inline citation insertion
+ * - Citation numbers, with inline markers where a sentence names a source
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { createRequire } from "node:module";
+import { extractReadableContent } from "./extract.js";
+import { isBinaryType, safeFetch } from "./safe-fetch.js";
+
+const { version } = createRequire(import.meta.url)("../package.json") as { version: string };
 
 // ============================================================================
 // Types - Multi-Agent Architecture
@@ -32,6 +39,7 @@ interface GoogleSearchItem {
   link: string;
   snippet: string;
   displayLink?: string;
+  image?: { contextLink: string };
 }
 
 interface GoogleSearchResponse {
@@ -114,7 +122,7 @@ const sessions = new Map<string, ResearchSession>();
 
 const server = new McpServer({
   name: "google-research",
-  version: "2.0.0",
+  version,
 });
 
 // Coverage thresholds for adaptive stopping
@@ -137,7 +145,8 @@ const MIN_SOURCES_PER_ASPECT = {
 
 async function googleSearch(
   query: string,
-  numResults: number = 10
+  numResults: number = 10,
+  images: boolean = false
 ): Promise<{ items: GoogleSearchItem[]; totalResults: number; searchTime: number }> {
   if (!GOOGLE_API_KEY || !GOOGLE_CX) {
     throw new Error("Missing GOOGLE_API_KEY or GOOGLE_CX environment variables");
@@ -149,11 +158,14 @@ async function googleSearch(
   url.searchParams.set("q", query);
   url.searchParams.set("num", Math.min(numResults, 10).toString());
 
-  const response = await fetch(url.toString());
+  if (images) url.searchParams.set("searchType", "image");
+
+  const response = await fetch(url.toString(), { signal: AbortSignal.timeout(20000) });
   const data = (await response.json()) as GoogleSearchResponse;
 
   if (data.error) {
-    throw new Error(`Google API Error: ${data.error.message}`);
+    // The key is in the request URL, so never repeat it from an error message
+    throw new Error(`Google API Error: ${data.error.message.replaceAll(GOOGLE_API_KEY, "[redacted]")}`);
   }
 
   return {
@@ -169,86 +181,23 @@ async function googleSearch(
 
 async function fetchFullPageContent(url: string, maxLength: number = 50000): Promise<string> {
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 30000);
-
-    const response = await fetch(url, {
-      signal: controller.signal,
+    const response = await safeFetch(url, {
+      timeoutMs: 30000,
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
       },
-      redirect: "follow",
     });
 
-    clearTimeout(timeout);
-    
-    if (!response.ok) return "";
+    if (response.status < 200 || response.status >= 300) return "";
+    if (isBinaryType(response.contentType)) return "[Binary content - skipped]";
 
-    const contentType = response.headers.get("content-type") || "";
-    if (contentType.match(/image|video|audio|pdf|octet-stream|zip|tar/)) {
-      return "[Binary content - skipped]";
-    }
-
-    const html = await response.text();
-    return extractReadableContent(html, maxLength);
+    return extractReadableContent(response.body, maxLength);
   } catch (err) {
     console.error(`Fetch error for ${url}:`, err);
     return "";
   }
-}
-
-function extractReadableContent(html: string, maxLength: number): string {
-  let text = html;
-
-  // Remove non-content elements
-  text = text.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "");
-  text = text.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "");
-  text = text.replace(/<nav[^>]*>[\s\S]*?<\/nav>/gi, "");
-  text = text.replace(/<footer[^>]*>[\s\S]*?<\/footer>/gi, "");
-  text = text.replace(/<header[^>]*>[\s\S]*?<\/header>/gi, "");
-  text = text.replace(/<aside[^>]*>[\s\S]*?<\/aside>/gi, "");
-  text = text.replace(/<noscript[^>]*>[\s\S]*?<\/noscript>/gi, "");
-  text = text.replace(/<iframe[^>]*>[\s\S]*?<\/iframe>/gi, "");
-  text = text.replace(/<form[^>]*>[\s\S]*?<\/form>/gi, "");
-  text = text.replace(/<!--[\s\S]*?-->/g, "");
-  
-  const titleMatch = text.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  const title = titleMatch ? titleMatch[1].trim() : "";
-
-  const metaMatch = text.match(/<meta[^>]*name=["']description["'][^>]*content=["']([^"']+)["']/i);
-  const metaDesc = metaMatch ? metaMatch[1].trim() : "";
-
-  let mainContent = "";
-  const articleMatch = text.match(/<article[^>]*>([\s\S]*?)<\/article>/i);
-  const mainMatch = text.match(/<main[^>]*>([\s\S]*?)<\/main>/i);
-  const contentMatch = text.match(/<div[^>]*(?:class|id)=["'][^"']*(?:content|article|post|entry|text)[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
-  
-  if (articleMatch) mainContent = articleMatch[1];
-  else if (mainMatch) mainContent = mainMatch[1];
-  else if (contentMatch) mainContent = contentMatch[1];
-  else {
-    const bodyMatch = text.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
-    mainContent = bodyMatch ? bodyMatch[1] : text;
-  }
-
-  mainContent = mainContent.replace(/<[^>]+>/g, " ");
-  mainContent = mainContent
-    .replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'")
-    .replace(/&mdash;/g, "—").replace(/&ndash;/g, "–").replace(/&hellip;/g, "...")
-    .replace(/&#(\d+);/g, (_, num) => String.fromCharCode(parseInt(num, 10)))
-    .replace(/&[a-z]+;/gi, " ");
-
-  mainContent = mainContent.replace(/\s+/g, " ").replace(/\n\s*\n/g, "\n\n").trim();
-
-  let result = "";
-  if (title) result += `TITLE: ${title}\n\n`;
-  if (metaDesc) result += `SUMMARY: ${metaDesc}\n\n`;
-  result += `CONTENT:\n${mainContent}`;
-
-  return result.slice(0, maxLength);
 }
 
 // ============================================================================
@@ -294,7 +243,7 @@ function assessSourceQuality(url: string): { score: number; tier: ResearchSource
   for (const p of general) if (p.test(domain)) return { score: 5, tier: "general" };
 
   const low = [
-    /pinterest/, /facebook\.com/, /twitter\.com/, /x\.com/,
+    /pinterest/, /facebook\.com/, /twitter\.com/, /(^|\.)x\.com$/,
     /instagram\.com/, /tiktok\.com/, /snapchat\.com/,
     /reddit\.com/, /quora\.com/, /linkedin\.com/,
     /w3schools\.com/, /geeksforgeeks\.org/
@@ -631,7 +580,8 @@ function insertCitations(report: string, sources: ResearchSource[]): string {
   
   // Insert citation markers after key claims
   // Look for sentences that likely need citations
-  const sentences = citedReport.split(/(?<=[.!?])\s+/);
+  // The separators are kept, so that line breaks in the Markdown survive
+  const sentences = citedReport.split(/(?<=[.!?])(\s+)/);
   const citedSentences: string[] = [];
   
   for (const sentence of sentences) {
@@ -653,7 +603,7 @@ function insertCitations(report: string, sources: ResearchSource[]): string {
     citedSentences.push(citedSentence);
   }
   
-  citedReport = citedSentences.join(" ");
+  citedReport = citedSentences.join("");
   
   // Add references section
   citedReport += "\n\n## References\n\n";
@@ -717,7 +667,7 @@ function createSession(topic: string, depth: "basic" | "moderate" | "comprehensi
 
 // ============================================================================
 // MAIN ORCHESTRATION: Multi-Agent Research Loop
-// Implements the full Anthropic architecture
+// Follows the outline of the Anthropic system
 // ============================================================================
 
 async function executeMultiAgentResearch(
@@ -853,7 +803,7 @@ function generateFinalReport(session: ResearchSession): string {
   
   // Executive Summary
   report += `## Executive Summary\n\n`;
-  report += `Research conducted using **Anthropic's Multi-Agent Architecture** with:\n`;
+  report += `Automated search in the style of Anthropic's multi-agent research system, with no language model in the server:\n`;
   report += `- **${session.subagents.length} subagents** researching ${session.memory.aspectsCovered.size} aspects in parallel\n`;
   report += `- **${session.iteration + 1} iterations** with adaptive stopping (coverage: ${lastEval?.coverageScore || 0}%)\n`;
   report += `- **${sources.length} sources** analyzed with ${(totalContent / 1000).toFixed(0)}K characters of content\n\n`;
@@ -1021,11 +971,8 @@ For deep research with full page content, use google_research or deep_search ins
 server.tool(
   "deep_search",
   `Performs a comprehensive web search by querying Google, fetching the FULL content 
-from top results using advanced content extraction (Readability algorithm), and 
-returning consolidated content. Supports web, news, and image search types.
-Includes retry logic for reliability.
-
-This is TRUE deep research - it actually READS the pages, not just snippets.`,
+from top results, and returning consolidated content. Supports web, news, and
+image search types. Image search returns URLs only and fetches no pages.`,
   {
     query: z.string().describe("The search query to look up"),
     search_type: z.enum(["web", "news", "images"]).default("web").optional()
@@ -1061,10 +1008,20 @@ This is TRUE deep research - it actually READS the pages, not just snippets.`,
         searchQuery = `${searchQuery} ${domains}`;
       }
 
-      const results = await googleSearch(searchQuery, numResults);
+      const results = await googleSearch(searchQuery, numResults, searchType === "images");
       
       if (results.items.length === 0) {
         return { content: [{ type: "text" as const, text: `No results for: "${query}"` }] };
+      }
+
+      if (searchType === "images") {
+        let output = `# Image Search Results: "${query}"\n\n`;
+        results.items.forEach((item, i) => {
+          output += `## [${i + 1}] ${item.title}\n\n`;
+          output += `- **Image URL:** ${item.link}\n`;
+          output += `- **Page:** ${item.image?.contextLink || "unknown"}\n\n`;
+        });
+        return { content: [{ type: "text" as const, text: output }] };
       }
 
       console.error(`Fetching full content from ${results.items.length} pages...`);
@@ -1181,23 +1138,17 @@ and returns consolidated results. Optimized for news and current events.`,
 
 server.tool(
   "google_research",
-  `Perform extensive DEEP research on a topic using Anthropic's Multi-Agent Research Architecture.
+  `Research a topic with many searches and return one report with the page texts and numbered sources.
 
-This tool implements the FULL multi-agent system:
-
-1. **Lead Researcher (Orchestrator)**: Plans approach, coordinates subagents, synthesizes results
-2. **Search Subagents**: Parallel workers for different aspects (spawned dynamically)
-3. **Citation Agent**: Processes documents and inserts inline citations
-4. **Memory Module**: Persists context, findings, and gaps across iterations
+The steps follow the outline of Anthropic's multi-agent research system, but no language model
+runs in this server. The report is collected text, so the caller must read it and draw conclusions.
 
 **Process Flow:**
-1. Think (Plan Approach) - Decompose topic into aspects
-2. Create Subagents - Spawn parallel workers for each aspect
-3. Execute Research - Each subagent: web_search → think(evaluate) → complete_task
-4. Think (Synthesize) - Combine findings, calculate coverage
-5. Evaluate - "More research needed?" decision with adaptive stopping
-6. Citation Agent - Process report and insert citations
-7. Return Final Report
+1. Split the topic into fixed aspects (overview, mechanism, use cases, ...)
+2. Search the aspects in parallel and fetch the pages found
+3. Score coverage by aspects searched, source domains and amount of text
+4. Repeat for missing aspects until the score or the iteration limit is reached
+5. Number the sources and return the report
 
 **Depth Levels:**
 - basic: 2 iterations max, 2 aspects, ~60% coverage threshold
@@ -1245,7 +1196,8 @@ This tool implements the FULL multi-agent system:
 server.tool(
   "fetch_page",
   `Fetch and extract the full readable content from a single URL.
-Uses Readability-style extraction to get the main content, removing navigation, ads, etc.`,
+Returns the main content without scripts, navigation, headers and footers.
+Only public http and https addresses are fetched.`,
   {
     url: z.string().url().describe("URL to fetch"),
     max_length: z.number().min(1000).max(100000).default(50000).optional()
@@ -1641,7 +1593,7 @@ The subagent will:
 server.tool(
   "evaluate_coverage",
   `Evaluate the current research coverage and identify gaps.
-This implements the "More research needed?" decision point from Anthropic's architecture.`,
+The score counts aspects searched, source domains and amount of text. It does not judge the content.`,
   {
     sessionId: z.string().describe("Research session ID"),
   },
@@ -1696,30 +1648,7 @@ async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
   
-  console.error("=".repeat(60));
-  console.error("Google Research MCP Server v2.0.0");
-  console.error("Multi-Agent Research Architecture (Anthropic Compliant)");
-  console.error("=".repeat(60));
-  console.error("");
-  console.error("Architecture Components:");
-  console.error("  - Lead Researcher (Orchestrator)");
-  console.error("  - Search Subagents (Parallel Workers)");
-  console.error("  - Citation Agent");
-  console.error("  - Memory Module");
-  console.error("");
-  console.error("Tools Available:");
-  console.error("  1. google_search      - Simple search (snippets)");
-  console.error("  2. deep_search        - Search + fetch full content");
-  console.error("  3. deep_search_news   - News-specific deep search");
-  console.error("  4. google_research    - Full multi-agent research");
-  console.error("  5. fetch_page         - Fetch single page content");
-  console.error("  6. research_session   - Session management");
-  console.error("  7. add_source         - Add source to session");
-  console.error("  8. web_search         - Search with quality scoring");
-  console.error("  9. get_citations      - Format citations");
-  console.error(" 10. run_subagent       - Manually spawn subagent");
-  console.error(" 11. evaluate_coverage  - Check coverage & gaps");
-  console.error("");
+  console.error(`Google Research MCP Server v${version} running`);
 }
 
 main().catch((error) => {

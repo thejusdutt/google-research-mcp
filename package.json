@@ -1,7 +1,7 @@
 {
   "name": "google-research-mcp",
-  "version": "2.0.0",
-  "description": "Multi-Agent Research MCP server - fully compliant with Anthropic's multi-agent architecture",
+  "version": "2.0.1",
+  "description": "MCP server for Google web research: runs parallel searches by aspect, fetches the pages, scores sources and returns one report with numbered citations",
   "type": "module",
   "main": "build/index.js",
   "bin": {
@@ -9,8 +9,9 @@
   },
   "scripts": {
     "build": "tsc",
+    "test": "npm run build && node --test test/*.test.mjs",
     "start": "node build/index.js",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "node -e \"require('fs').rmSync('build',{recursive:true,force:true})\" && npm run build"
   },
   "keywords": [
     "mcp",
@@ -38,7 +39,7 @@
     "node": ">=18.0.0"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "zod": "^3.24.0"
   },
   "devDependencies": {
